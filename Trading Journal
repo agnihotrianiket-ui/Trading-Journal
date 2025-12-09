@@ -1,0 +1,644 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, collection, addDoc, query, orderBy, onSnapshot, 
+  serverTimestamp, doc, updateDoc, deleteDoc 
+} from 'firebase/firestore';
+import { 
+  getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, 
+  BarChart, Bar, Legend, PieChart, Pie, Cell 
+} from 'recharts';
+import { 
+  Plus, Save, Trash2, TrendingUp, TrendingDown, BookOpen, 
+  Activity, AlertTriangle, CheckCircle, Clock, Calendar, 
+  Filter, Search, ArrowRight, DollarSign, BrainCircuit
+} from 'lucide-react';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Constants & Utilities ---
+const COLORS = {
+  success: '#10b981', // green-500
+  danger: '#ef4444',  // red-500
+  warning: '#f59e0b', // amber-500
+  primary: '#3b82f6', // blue-500
+  dark: '#1e293b',    // slate-800
+};
+
+const formatCurrency = (val) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(val);
+
+// Heuristic Analysis Engine
+const analyzeTradeHealth = (trade) => {
+  const insights = [];
+  const riskPerTrade = Math.abs(trade.netProfit) / trade.requiredCapital * 100;
+  
+  // 1. Risk Management Check
+  if (trade.requiredCapital > 0 && riskPerTrade > 5 && trade.netProfit < 0) {
+    insights.push({ type: 'danger', msg: `High Risk: You lost ${riskPerTrade.toFixed(2)}% of capital on this trade. Aim for < 2%.` });
+  }
+
+  // 2. Risk/Reward Check (if targets were provided - assuming simple R:R based on result for now)
+  // In a full version, we'd compare Entry-StopLoss vs Entry-Target. 
+  // Here we infer from outcome.
+  
+  // 3. Duration Analysis
+  const entryTime = new Date(`2000/01/01 ${trade.entryTime}`);
+  const exitTime = new Date(`2000/01/01 ${trade.exitTime}`);
+  const durationMins = (exitTime - entryTime) / 60000;
+  
+  if (durationMins < 5 && Math.abs(trade.pnl) > 1000) {
+    insights.push({ type: 'warning', msg: "Scalping Volatility: Large P&L swing in under 5 minutes. Verify this wasn't emotional trading." });
+  }
+
+  // 4. Overtrading Check (Contextual - usually requires history, but we can flag high frequency times)
+  const hour = parseInt(trade.entryTime.split(':')[0]);
+  if (hour >= 11 && hour <= 13 && trade.netProfit < 0) {
+    insights.push({ type: 'info', msg: "Mid-Day Slump: You took a loss during typically low-volume hours (11 AM - 1 PM)." });
+  }
+
+  if (insights.length === 0) {
+    insights.push({ type: 'success', msg: "Trade execution looks stable based on single-trade metrics." });
+  }
+
+  return insights;
+};
+
+// --- Components ---
+
+const StatCard = ({ title, value, subtext, icon: Icon, trend }) => (
+  <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100 flex items-start justify-between">
+    <div>
+      <p className="text-slate-500 text-sm font-medium mb-1">{title}</p>
+      <h3 className="text-2xl font-bold text-slate-800">{value}</h3>
+      {subtext && <p className={`text-xs mt-2 ${trend === 'up' ? 'text-green-600' : trend === 'down' ? 'text-red-600' : 'text-slate-400'}`}>{subtext}</p>}
+    </div>
+    <div className={`p-3 rounded-lg ${trend === 'up' ? 'bg-green-50 text-green-600' : trend === 'down' ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'}`}>
+      <Icon size={20} />
+    </div>
+  </div>
+);
+
+const TradeForm = ({ user, onClose }) => {
+  const [formData, setFormData] = useState({
+    entryDate: new Date().toISOString().split('T')[0],
+    instrument: 'FNO',
+    tradeType: 'Long',
+    name: '',
+    quantity: 1,
+    buyPrice: 0,
+    sellPrice: 0,
+    entryTime: '09:15',
+    exitTime: '15:30',
+    requiredCapital: 0,
+    charges: 0,
+    analysis: '',
+    status: 'Planned' // Planned, Executed
+  });
+
+  const [calculations, setCalculations] = useState({ pnl: 0, netProfit: 0 });
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Auto-calculate P&L
+  useEffect(() => {
+    let rawPnl = 0;
+    if (formData.tradeType === 'Long') {
+      rawPnl = (Number(formData.sellPrice) - Number(formData.buyPrice)) * Number(formData.quantity);
+    } else {
+      rawPnl = (Number(formData.buyPrice) - Number(formData.sellPrice)) * Number(formData.quantity);
+    }
+    const net = rawPnl - Number(formData.charges);
+    setCalculations({ pnl: rawPnl, netProfit: net });
+  }, [formData.buyPrice, formData.sellPrice, formData.quantity, formData.tradeType, formData.charges]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!user || !formData.analysis.trim()) return;
+
+    setIsSubmitting(true);
+    try {
+      const tradeData = {
+        ...formData,
+        ...calculations,
+        tradeOutput: calculations.netProfit > 0 ? 'Success' : 'Failed',
+        userId: user.uid,
+        createdAt: serverTimestamp(),
+        // Add parsed timestamps for sorting
+        entryDateTime: new Date(`${formData.entryDate}T${formData.entryTime}`).getTime()
+      };
+
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'trades'), tradeData);
+      onClose();
+    } catch (error) {
+      console.error("Error adding trade:", error);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50 overflow-y-auto">
+      <div className="bg-white rounded-2xl w-full max-w-4xl max-h-[90vh] overflow-y-auto shadow-2xl">
+        <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50 sticky top-0 z-10">
+          <div>
+            <h2 className="text-xl font-bold text-slate-800">New Journal Entry</h2>
+            <p className="text-sm text-slate-500">Record your execution and rationale</p>
+          </div>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-600">✕</button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-6 grid grid-cols-1 lg:grid-cols-2 gap-8">
+          
+          {/* Left Column: Data Entry */}
+          <div className="space-y-6">
+            <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider mb-4">Trade Details</h3>
+            
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Date</label>
+                <input required type="date" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.entryDate} onChange={e => setFormData({...formData, entryDate: e.target.value})} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Instrument</label>
+                <select className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.instrument} onChange={e => setFormData({...formData, instrument: e.target.value})}>
+                  <option value="FNO">FNO (Options/Futures)</option>
+                  <option value="Equity">Equity Intraday</option>
+                  <option value="Swing">Equity Swing</option>
+                  <option value="Crypto">Crypto</option>
+                  <option value="Forex">Forex</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Symbol / Name</label>
+                <input required type="text" placeholder="e.g. NIFTY 25000 CE" className="w-full p-2 border border-slate-300 rounded-lg text-sm font-medium"
+                  value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Direction</label>
+                <div className="flex bg-slate-100 rounded-lg p-1">
+                  <button type="button" 
+                    className={`flex-1 text-xs py-1.5 rounded-md font-medium transition-all ${formData.tradeType === 'Long' ? 'bg-green-500 text-white shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                    onClick={() => setFormData({...formData, tradeType: 'Long'})}>Long</button>
+                  <button type="button" 
+                    className={`flex-1 text-xs py-1.5 rounded-md font-medium transition-all ${formData.tradeType === 'Short' ? 'bg-red-500 text-white shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                    onClick={() => setFormData({...formData, tradeType: 'Short'})}>Short</button>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Qty</label>
+                <input required type="number" min="1" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.quantity} onChange={e => setFormData({...formData, quantity: e.target.value})} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Buy Price</label>
+                <input required type="number" step="0.01" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.buyPrice} onChange={e => setFormData({...formData, buyPrice: e.target.value})} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Sell Price</label>
+                <input required type="number" step="0.01" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.sellPrice} onChange={e => setFormData({...formData, sellPrice: e.target.value})} />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Entry Time</label>
+                <input type="time" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.entryTime} onChange={e => setFormData({...formData, entryTime: e.target.value})} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Exit Time</label>
+                <input type="time" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.exitTime} onChange={e => setFormData({...formData, exitTime: e.target.value})} />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Required Capital</label>
+                <input type="number" step="0.01" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.requiredCapital} onChange={e => setFormData({...formData, requiredCapital: e.target.value})} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Total Charges (STT+Brkg)</label>
+                <input type="number" step="0.01" className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  value={formData.charges} onChange={e => setFormData({...formData, charges: e.target.value})} />
+              </div>
+            </div>
+
+            {/* Live Calculation Preview */}
+            <div className={`p-4 rounded-xl border ${calculations.netProfit >= 0 ? 'bg-green-50 border-green-100' : 'bg-red-50 border-red-100'}`}>
+              <div className="flex justify-between items-center mb-2">
+                <span className="text-slate-600 text-sm">Gross P&L</span>
+                <span className={`font-semibold ${calculations.pnl >= 0 ? 'text-green-700' : 'text-red-700'}`}>
+                  {formatCurrency(calculations.pnl)}
+                </span>
+              </div>
+              <div className="flex justify-between items-center pt-2 border-t border-slate-200/50">
+                <span className="text-slate-800 font-bold text-sm">Net Profit</span>
+                <span className={`font-bold text-lg ${calculations.netProfit >= 0 ? 'text-green-700' : 'text-red-700'}`}>
+                  {formatCurrency(calculations.netProfit)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Analysis & Insights */}
+          <div className="flex flex-col h-full">
+            <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider mb-4 flex items-center gap-2">
+              <BrainCircuit size={16} /> Analysis & Reflection
+            </h3>
+            
+            <div className="flex-grow flex flex-col gap-4">
+              <div className="bg-blue-50 p-4 rounded-xl border border-blue-100">
+                <h4 className="text-blue-800 font-semibold text-sm mb-2">Pre-Save Checklist</h4>
+                <ul className="text-xs text-blue-700 space-y-1 list-disc pl-4">
+                  <li>Did you follow your trading plan?</li>
+                  <li>Was the risk within your 1-2% limit?</li>
+                  <li>Did you exit based on technicals or emotions?</li>
+                </ul>
+              </div>
+
+              <div className="flex-grow">
+                <label className="block text-sm font-medium text-slate-700 mb-2">
+                  Trade Logic & Psychology <span className="text-red-500">*</span>
+                </label>
+                <textarea 
+                  required
+                  placeholder="Why did you take this trade? How did you feel? What did you learn? (Required to save)"
+                  className="w-full h-full min-h-[200px] p-4 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 resize-none bg-slate-50"
+                  value={formData.analysis}
+                  onChange={e => setFormData({...formData, analysis: e.target.value})}
+                />
+              </div>
+
+              {!formData.analysis.trim() && (
+                <div className="flex items-center gap-2 text-amber-600 bg-amber-50 p-3 rounded-lg text-xs font-medium">
+                  <AlertTriangle size={16} />
+                  <span>Analysis is mandatory. You cannot save without it.</span>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 flex justify-end gap-3">
+              <button type="button" onClick={onClose} className="px-6 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition-colors">
+                Cancel
+              </button>
+              <button 
+                type="submit" 
+                disabled={!formData.analysis.trim() || isSubmitting}
+                className="px-6 py-2.5 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 transition-all shadow-lg shadow-slate-200"
+              >
+                {isSubmitting ? 'Saving...' : <><Save size={16} /> Save Journal Entry</>}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+const Dashboard = ({ trades }) => {
+  // --- Analytics Logic ---
+  const stats = useMemo(() => {
+    const totalTrades = trades.length;
+    if (totalTrades === 0) return null;
+
+    const winners = trades.filter(t => t.netProfit > 0);
+    const losers = trades.filter(t => t.netProfit <= 0);
+    const winRate = (winners.length / totalTrades) * 100;
+    
+    const totalProfit = trades.reduce((acc, t) => acc + Number(t.netProfit), 0);
+    const grossWin = winners.reduce((acc, t) => acc + Number(t.netProfit), 0);
+    const grossLoss = Math.abs(losers.reduce((acc, t) => acc + Number(t.netProfit), 0));
+    
+    const profitFactor = grossLoss === 0 ? grossWin : (grossWin / grossLoss);
+    const avgWin = winners.length ? grossWin / winners.length : 0;
+    const avgLoss = losers.length ? grossLoss / losers.length : 0;
+
+    // Cumulative PnL for Chart
+    let runningPnL = 0;
+    const equityCurve = trades
+      .sort((a, b) => a.entryDateTime - b.entryDateTime) // Ensure sorted by time
+      .map((t, index) => {
+        runningPnL += Number(t.netProfit);
+        return {
+          name: index + 1, // Trade Number
+          pnl: runningPnL,
+          tradePnl: t.netProfit,
+          date: t.entryDate
+        };
+      });
+      
+    // Time of Day Analysis
+    const hourBuckets = {};
+    trades.forEach(t => {
+      const hour = t.entryTime.split(':')[0]; // "09", "10"
+      if (!hourBuckets[hour]) hourBuckets[hour] = { hour, profit: 0, count: 0 };
+      hourBuckets[hour].profit += Number(t.netProfit);
+      hourBuckets[hour].count += 1;
+    });
+    const hourlyData = Object.values(hourBuckets).sort((a, b) => parseInt(a.hour) - parseInt(b.hour));
+
+    return { totalTrades, winRate, totalProfit, profitFactor, avgWin, avgLoss, equityCurve, hourlyData };
+  }, [trades]);
+
+  if (!stats) return (
+    <div className="flex flex-col items-center justify-center h-64 text-slate-400">
+      <BookOpen size={48} className="mb-4 opacity-50" />
+      <p>No trades journaled yet. Add your first trade to see analytics.</p>
+    </div>
+  );
+
+  return (
+    <div className="space-y-8 animate-in fade-in duration-500">
+      {/* Top Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        <StatCard 
+          title="Net P&L" 
+          value={formatCurrency(stats.totalProfit)} 
+          trend={stats.totalProfit >= 0 ? 'up' : 'down'}
+          icon={DollarSign}
+        />
+        <StatCard 
+          title="Win Rate" 
+          value={`${stats.winRate.toFixed(1)}%`} 
+          subtext={`${stats.totalTrades} Trades`}
+          trend={stats.winRate > 50 ? 'up' : 'warning'}
+          icon={Activity}
+        />
+        <StatCard 
+          title="Profit Factor" 
+          value={stats.profitFactor.toFixed(2)} 
+          subtext="> 1.5 is healthy"
+          trend={stats.profitFactor > 1.5 ? 'up' : stats.profitFactor < 1 ? 'down' : 'warning'}
+          icon={TrendingUp}
+        />
+        <StatCard 
+          title="Avg Risk:Reward" 
+          value={`1 : ${(stats.avgWin / (stats.avgLoss || 1)).toFixed(2)}`}
+          subtext={`Avg Win: ${formatCurrency(stats.avgWin)}`}
+          trend="neutral"
+          icon={Filter}
+        />
+      </div>
+
+      {/* Charts Section */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Main Equity Curve */}
+        <div className="lg:col-span-2 bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+          <h3 className="text-lg font-bold text-slate-800 mb-6">Equity Curve</h3>
+          <div className="h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={stats.equityCurve}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                <XAxis dataKey="name" hide />
+                <YAxis hide domain={['auto', 'auto']} />
+                <Tooltip 
+                  formatter={(val) => formatCurrency(val)}
+                  contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+                />
+                <Line 
+                  type="monotone" 
+                  dataKey="pnl" 
+                  stroke={stats.totalProfit >= 0 ? COLORS.success : COLORS.danger} 
+                  strokeWidth={3} 
+                  dot={false} 
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Hourly Performance */}
+        <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+          <h3 className="text-lg font-bold text-slate-800 mb-6">Hourly Performance</h3>
+          <div className="h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={stats.hourlyData} layout="vertical">
+                <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
+                <XAxis type="number" hide />
+                <YAxis dataKey="hour" type="category" width={30} tickFormatter={(val) => `${val}h`} axisLine={false} tickLine={false} />
+                <Tooltip formatter={(val) => formatCurrency(val)} cursor={{fill: 'transparent'}} />
+                <Bar dataKey="profit" radius={[0, 4, 4, 0]}>
+                  {stats.hourlyData.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={entry.profit >= 0 ? COLORS.success : COLORS.danger} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const TradeList = ({ trades, onDelete }) => {
+  return (
+    <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
+      <div className="overflow-x-auto">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500 uppercase tracking-wider">
+              <th className="p-4 font-semibold">Date</th>
+              <th className="p-4 font-semibold">Instrument</th>
+              <th className="p-4 font-semibold">Type</th>
+              <th className="p-4 font-semibold text-right">P&L</th>
+              <th className="p-4 font-semibold text-right">ROI</th>
+              <th className="p-4 font-semibold">Analysis/Insight</th>
+              <th className="p-4 font-semibold text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {trades.map((trade) => {
+              const roi = trade.requiredCapital > 0 ? (trade.netProfit / trade.requiredCapital) * 100 : 0;
+              const insights = analyzeTradeHealth(trade);
+
+              return (
+                <tr key={trade.id} className="hover:bg-slate-50 transition-colors group">
+                  <td className="p-4 text-sm text-slate-600 font-medium whitespace-nowrap">
+                    {trade.entryDate}<br/>
+                    <span className="text-xs text-slate-400 font-normal">{trade.entryTime}</span>
+                  </td>
+                  <td className="p-4 text-sm text-slate-800 font-bold">{trade.name}</td>
+                  <td className="p-4">
+                    <span className={`px-2 py-1 rounded text-xs font-medium ${trade.tradeType === 'Long' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                      {trade.tradeType}
+                    </span>
+                  </td>
+                  <td className={`p-4 text-sm font-bold text-right ${trade.netProfit >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                    {formatCurrency(trade.netProfit)}
+                  </td>
+                  <td className={`p-4 text-sm text-right ${roi >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                    {roi.toFixed(2)}%
+                  </td>
+                  <td className="p-4 text-sm text-slate-600 max-w-md">
+                    <p className="line-clamp-2 italic">"{trade.analysis}"</p>
+                    {insights.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {insights.map((insight, i) => (
+                          <span key={i} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border ${
+                            insight.type === 'danger' ? 'bg-red-50 border-red-200 text-red-700' :
+                            insight.type === 'warning' ? 'bg-amber-50 border-amber-200 text-amber-700' :
+                            'bg-blue-50 border-blue-200 text-blue-700'
+                          }`}>
+                            {insight.type === 'danger' ? <AlertTriangle size={10} /> : <BrainCircuit size={10} />}
+                            {insight.msg.split(':')[0]}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </td>
+                  <td className="p-4 text-center">
+                    <button 
+                      onClick={() => onDelete(trade.id)}
+                      className="text-slate-300 hover:text-red-500 p-2 rounded-full hover:bg-red-50 transition-colors"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+            {trades.length === 0 && (
+              <tr>
+                <td colSpan="7" className="p-8 text-center text-slate-400">
+                  No trades found. Start journaling to see your history.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [trades, setTrades] = useState([]);
+  const [showForm, setShowForm] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  // Auth & Data Fetching
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+
+    const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setLoading(false);
+    });
+    return () => unsubscribeAuth();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    
+    // Using simple queries to comply with constraints (no complex compound queries without index)
+    const q = query(
+      collection(db, 'artifacts', appId, 'users', user.uid, 'trades'),
+      orderBy('createdAt', 'desc') 
+    );
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const tradesData = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setTrades(tradesData);
+    }, (error) => console.error("Firestore Error:", error));
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const handleDelete = async (id) => {
+    if (confirm('Are you sure you want to delete this journal entry?')) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'trades', id));
+    }
+  };
+
+  if (loading) return <div className="min-h-screen bg-slate-50 flex items-center justify-center text-slate-400">Loading Journal...</div>;
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans">
+      {/* Navigation */}
+      <nav className="bg-white border-b border-slate-200 sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="bg-blue-600 text-white p-2 rounded-lg">
+              <BookOpen size={20} />
+            </div>
+            <h1 className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-700 to-indigo-700">
+              TradeJournal<span className="font-light text-slate-400">Pro</span>
+            </h1>
+          </div>
+          <div className="flex items-center gap-4">
+            <span className="text-xs text-slate-400 bg-slate-100 px-3 py-1 rounded-full hidden sm:block">
+              {user ? `User: ${user.uid.slice(0, 6)}...` : 'Guest Mode'}
+            </span>
+            <button 
+              onClick={() => setShowForm(true)}
+              className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-sm font-medium flex items-center gap-2 transition-all shadow-lg shadow-slate-200"
+            >
+              <Plus size={18} />
+              <span className="hidden sm:inline">New Entry</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      {/* Main Content */}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+        
+        {/* Header Section */}
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div>
+            <h2 className="text-2xl font-bold text-slate-800">Dashboard</h2>
+            <p className="text-slate-500 text-sm mt-1">Analyze your edge and refine your execution.</p>
+          </div>
+        </div>
+
+        {/* Dashboard Stats & Charts */}
+        <Dashboard trades={trades} />
+
+        {/* Trade History */}
+        <div>
+          <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
+            <Calendar size={20} className="text-slate-400" /> Recent Journals
+          </h3>
+          <TradeList trades={trades} onDelete={handleDelete} />
+        </div>
+
+      </main>
+
+      {/* Modals */}
+      {showForm && <TradeForm user={user} onClose={() => setShowForm(false)} />}
+    </div>
+  );
+}
+
